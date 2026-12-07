@@ -17,11 +17,6 @@ import pandas as pd
 from bs4 import BeautifulSoup
 
 # Optional NLP deps — imported lazily so scrape-only mode works without them
-try:
-    import language_tool_python
-    from sentence_transformers import SentenceTransformer, util
-
-# --- Internal bot auth header (added for Cloudflare Bot Fight Mode allowlist) ---
 INTERNAL_BOT_KEY = os.environ.get("INTERNAL_BOT_KEY", "")
 if INTERNAL_BOT_KEY:
     _wp_host_hint = os.environ.get("WP_BASE_URL", "").split("//")[-1].split("/")[0]
@@ -34,6 +29,11 @@ if INTERNAL_BOT_KEY:
         return _orig_session_request(self, method, url, *args, **kwargs)
     requests.Session.request = _internal_auth_patched_request
     NLP_AVAILABLE = True
+try:
+    import language_tool_python
+    from sentence_transformers import SentenceTransformer, util
+
+# --- Internal bot auth header (added for Cloudflare Bot Fight Mode allowlist) ---
 except ImportError:
     NLP_AVAILABLE = False
 
