@@ -18,20 +18,10 @@ from bs4 import BeautifulSoup
 
 # Optional NLP deps — imported lazily so scrape-only mode works without them
 INTERNAL_BOT_KEY = os.environ.get("INTERNAL_BOT_KEY", "")
-if INTERNAL_BOT_KEY:
-    _wp_host_hint = os.environ.get("WP_BASE_URL", "").split("//")[-1].split("/")[0]
-    _orig_session_request = requests.Session.request
-    def _internal_auth_patched_request(self, method, url, *args, **kwargs):
-        if not _wp_host_hint or _wp_host_hint in str(url):
-            headers = dict(kwargs.get("headers") or {})
-            headers.setdefault("X-Internal-Auth", INTERNAL_BOT_KEY)
-            kwargs["headers"] = headers
-        return _orig_session_request(self, method, url, *args, **kwargs)
-    requests.Session.request = _internal_auth_patched_request
-    NLP_AVAILABLE = True
 try:
     import language_tool_python
     from sentence_transformers import SentenceTransformer, util
+    NLP_AVAILABLE = True
 
 # --- Internal bot auth header (added for Cloudflare Bot Fight Mode allowlist) ---
 except ImportError:
@@ -1331,7 +1321,8 @@ def _init_tracker():
 
 def load_processed_ids() -> tuple:
     _init_tracker()
-    df = pd.read_csv(PROCESSED_IDS_FILE)
+    df = pd.read_csv(PROCESSED_IDS_FILE, dtype=str, keep_default_na=False)
+    df = df[df["Status"].str.split("|", n=1).str[0] == "posted"]
     return (
         set(df["Job ID"].fillna("").astype(str)),
         set(df.get("Job URL", pd.Series()).fillna("").astype(str)),
@@ -1397,7 +1388,10 @@ def print_tracker_summary():
 
 def wp_headers() -> dict:
     token = base64.b64encode(f"{WP_USERNAME}:{WP_APP_PASSWORD}".encode()).decode()
-    return {"Authorization": f"Basic {token}", "Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"}
+    headers = {"Authorization": f"Basic {token}", "Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"}
+    if INTERNAL_BOT_KEY:
+        headers["X-Internal-Auth"] = INTERNAL_BOT_KEY
+    return headers
 
 
 def upload_logo(logo_url: str) -> Optional[int]:
@@ -1424,7 +1418,7 @@ def upload_logo(logo_url: str) -> Optional[int]:
         h["Content-Type"]        = img.headers.get("content-type", "image/jpeg")
         r = requests.post(
             WP_MEDIA_URL, headers=h, data=img.content,
-            auth=(WP_USERNAME, WP_APP_PASSWORD), timeout=15, verify=False,
+            auth=(WP_USERNAME, WP_APP_PASSWORD), timeout=15, allow_redirects=False,
         )
         r.raise_for_status()
         media_id = r.json().get("id")
@@ -1439,7 +1433,7 @@ def get_or_create_term(taxonomy_url: str, name: str) -> Optional[int]:
         return None
     slug = re.sub(r"[^a-z0-9-]", "-", name.lower().strip())
     try:
-        r     = requests.get(f"{taxonomy_url}?slug={slug}", headers=wp_headers(), timeout=10, verify=False)
+        r     = requests.get(f"{taxonomy_url}?slug={slug}", headers=wp_headers(), timeout=10, allow_redirects=False)
         terms = r.json()
         if isinstance(terms, list) and terms:
             return terms[0]["id"]
@@ -1449,7 +1443,7 @@ def get_or_create_term(taxonomy_url: str, name: str) -> Optional[int]:
         r = requests.post(
             taxonomy_url, json={"name": name, "slug": slug},
             headers=wp_headers(), auth=(WP_USERNAME, WP_APP_PASSWORD),
-            timeout=10, verify=False,
+            timeout=10, allow_redirects=False,
         )
         return r.json().get("id")
     except Exception as e:
@@ -1464,7 +1458,7 @@ def save_company(job: dict) -> tuple:
         return None, None
     slug = re.sub(r"[^a-z0-9-]", "-", name.lower())
     try:
-        r     = requests.get(f"{WP_COMPANY_URL}?slug={slug}", headers=wp_headers(), timeout=10, verify=False)
+        r     = requests.get(f"{WP_COMPANY_URL}?slug={slug}", headers=wp_headers(), timeout=10, allow_redirects=False)
         posts = r.json()
         if isinstance(posts, list) and posts:
             log.info(f"⏭ Company exists: {name}")
@@ -1493,7 +1487,7 @@ def save_company(job: dict) -> tuple:
     try:
         r = requests.post(
             WP_COMPANY_URL, json=payload, headers=wp_headers(),
-            auth=(WP_USERNAME, WP_APP_PASSWORD), timeout=15, verify=False,
+            auth=(WP_USERNAME, WP_APP_PASSWORD), timeout=15, allow_redirects=False,
         )
         r.raise_for_status()
         post = r.json()
@@ -1540,7 +1534,7 @@ def post_job_to_wp(job: dict, title: str, description: str) -> tuple:
 
     slug = re.sub(r"[^a-z0-9-]", "-", title.lower())[:80]
     try:
-        r     = requests.get(f"{WP_URL}?slug={slug}", headers=h, timeout=10, verify=False)
+        r     = requests.get(f"{WP_URL}?slug={slug}", headers=h, timeout=10, allow_redirects=False)
         posts = r.json()
         if isinstance(posts, list) and posts:
             log.info(f"⏭ Job already on WP: {title}")
@@ -1589,7 +1583,7 @@ def post_job_to_wp(job: dict, title: str, description: str) -> tuple:
         try:
             r = requests.post(
                 WP_URL, json=payload, headers=h,
-                auth=(WP_USERNAME, WP_APP_PASSWORD), timeout=20, verify=False,
+                auth=(WP_USERNAME, WP_APP_PASSWORD), timeout=20, allow_redirects=False,
             )
             r.raise_for_status()
             post = r.json()
@@ -1672,9 +1666,8 @@ def main():
             print_job(job, i, total)
 
             job_id = make_job_id(job, i)
-            mark_read(job_id, url, job["job_title"], job["company_name"], i)
-
             if publication_enabled:
+                mark_read(job_id, url, job["job_title"], job["company_name"], i)
                 # ── Paraphrase ────────────────────────────────
                 if args.no_paraphrase:
                     final_title = job["job_title"]
