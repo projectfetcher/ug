@@ -22,15 +22,16 @@ jobs:
           WP_USERNAME:      ${{ secrets.WP_USERNAME }}
           WP_APP_PASSWORD:  ${{ secrets.WP_APP_PASSWORD }}
           INTERNAL_BOT_KEY: ${{ secrets.INTERNAL_BOT_KEY }}
+          WP_BASE_URL:      ${{ secrets.WP_BASE_URL }}
           WP_SITE_URL:      ${{ secrets.WP_SITE_URL }}
           UG_BASE_URL:      ${{ secrets.UG_BASE_URL }}
         run: python ug.py
-      - name: Upload Excel output as artifact
+      - name: Upload jobs and tracker CSVs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: jobs-output-${{ github.run_id }}
           path: |
-            jobs_output.xlsx
+            jobs.csv
             processed_jobs.csv
           retention-days: 7
