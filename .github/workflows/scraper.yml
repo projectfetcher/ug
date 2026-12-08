@@ -3,11 +3,6 @@ on:
   schedule:
     - cron: '56 9,21 * * *'
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - ug.py
-      - .github/workflows/scraper.yml
 concurrency:
   group: uganda-job-publication
   cancel-in-progress: false
@@ -24,6 +19,12 @@ jobs:
           cache: "pip"
       - name: Install dependencies
         run: pip install -r requirements.txt
+      - name: Restore publication tracker
+        uses: actions/cache@v4
+        with:
+          path: processed_jobs.csv
+          key: jobs-tracker-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: jobs-tracker-
       - name: Run scraper
         env:
           MISTRAL_API_KEY:  ${{ secrets.MISTRAL_API_KEY }}
