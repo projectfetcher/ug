@@ -1527,20 +1527,37 @@ def post_job_to_wp(job: dict, title: str, description: str) -> tuple:
     if not deadline:
         deadline = sanitize_text(job.get("estimated_deadline", ""))
 
-    is_email = bool(re.match(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+\.[a-zA-Z]{2,}$", application))
-    is_url_v = bool(re.match(r"^https?://[^\s]+$", application))
-    if not (is_email or is_url_v):
-        application = ""
+    application = application_contact(application)
+    if not job_url or not application:
+        return None, None
 
-    slug = re.sub(r"[^a-z0-9-]", "-", title.lower())[:80]
+    title_slug = re.sub(r"[^a-z0-9]+", "-", job["job_title"].lower()).strip("-")[:65].rstrip("-")
+    source_id = hashlib.sha256(job_url.encode()).hexdigest()[:16]
+    slug = f"{title_slug or 'job'}-{source_id}"
     try:
-        r     = requests.get(f"{WP_URL}?slug={slug}", headers=h, timeout=10, allow_redirects=False)
-        posts = r.json()
-        if isinstance(posts, list) and posts:
-            log.info(f"⏭ Job already on WP: {title}")
-            return posts[0]["id"], posts[0].get("link")
-    except Exception:
-        pass
+        response = requests.get(
+            WP_URL, params={"slug": slug}, headers=h, timeout=10, allow_redirects=False,
+        )
+        response.raise_for_status()
+        for post in response.json():
+            if post.get("status") == "publish" and post.get("slug") == slug:
+                log.info("Job already published for source %s", job_url)
+                return post["id"], post.get("link")
+
+        # Jobs published before source-specific slugs still expose their original URL.
+        legacy = requests.get(
+            WP_URL, params={"search": job["job_title"], "per_page": 30},
+            headers=h, timeout=10, allow_redirects=False,
+        )
+        legacy.raise_for_status()
+        for post in legacy.json():
+            source_url = (post.get("meta") or {}).get("_job_source_url", "")
+            if post.get("status") == "publish" and source_url.rstrip("/") == job_url.rstrip("/"):
+                log.info("Matched previously published source %s", job_url)
+                return post["id"], post.get("link")
+    except (requests.RequestException, AttributeError, TypeError, ValueError) as error:
+        log.error("Could not verify existing listings before posting: %s", error)
+        return None, None
 
     attachment_id    = upload_logo(logo_url)
     region_term_id   = get_or_create_term(f"{WP_BASE}/job_listing_region", location)
@@ -1550,6 +1567,7 @@ def post_job_to_wp(job: dict, title: str, description: str) -> tuple:
 
     payload = {
         "title":          title,
+        "slug":           slug,
         "content":        description,
         "status":         "publish",
         "featured_media": attachment_id or 0,
@@ -1587,6 +1605,8 @@ def post_job_to_wp(job: dict, title: str, description: str) -> tuple:
             )
             r.raise_for_status()
             post = r.json()
+            if post.get("status") != "publish" or not post.get("id"):
+                raise ValueError("WordPress did not confirm publication")
             log.info(f"✅ Job posted: '{title}' → WP ID {post.get('id')}")
             return post.get("id"), post.get("link")
         except Exception as e:
