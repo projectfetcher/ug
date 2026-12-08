@@ -3,6 +3,14 @@ on:
   schedule:
     - cron: '56 9,21 * * *'
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ug.py
+      - .github/workflows/scraper.yml
+concurrency:
+  group: uganda-job-publication
+  cancel-in-progress: false
 jobs:
   scrape:
     runs-on: ubuntu-latest
@@ -25,7 +33,7 @@ jobs:
           WP_BASE_URL:      ${{ secrets.WP_BASE_URL }}
           WP_SITE_URL:      ${{ secrets.WP_SITE_URL }}
           UG_BASE_URL:      ${{ secrets.UG_BASE_URL }}
-        run: python ug.py
+        run: python ug.py --pages 2 --no-paraphrase
       - name: Upload jobs and tracker CSVs
         if: always()
         uses: actions/upload-artifact@v4
