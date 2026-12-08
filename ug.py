@@ -9,7 +9,7 @@ import argparse
 import os
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin, urlsplit
 from typing import Optional
 
 import requests
@@ -42,8 +42,8 @@ except ImportError:
 # ─────────────────────────────────────────────────────────────
 
 # ── Scraper ───────────────────────────────────────────────────
-BASE_URL    = os.getenv("UG_BASE_URL", "")
-LIST_PATH   = "/jobs/newest-jobs"
+BASE_URL    = (os.getenv("UG_BASE_URL") or "https://www.greatugandajobs.com").rstrip("/")
+LIST_PATH   = "/search-your-job/newest-jobs"
 PAGE_SIZE   = 20
 DELAY       = 1.5
 MAX_RETRIES = 3
@@ -60,7 +60,9 @@ WP_SITE_URL   = os.getenv("WP_SITE_URL",   "")
 WP_USERNAME   = os.getenv("WP_USERNAME",   "")
 WP_APP_PASSWORD = os.getenv("WP_APP_PASSWORD", "")
 
-WP_BASE       = f"{WP_SITE_URL}/wp-json/wp/v2"
+WP_BASE       = (WP_SITE_URL or os.getenv("WP_BASE_URL", "")).strip().rstrip("/")
+if WP_BASE and not WP_BASE.endswith("/wp-json/wp/v2"):
+    WP_BASE += "/wp-json/wp/v2"
 WP_URL        = f"{WP_BASE}/job-listings"
 WP_MEDIA_URL  = f"{WP_BASE}/media"
 WP_COMPANY_URL = f"{WP_BASE}/companies"          # adjust if CPT slug differs
@@ -157,6 +159,25 @@ _GENERIC_RE = re.compile("|".join(GENERIC_PATTERNS), re.I)
 # ─────────────────────────────────────────────────────────────
 _grammar_tool    = None
 _similarity_model = None
+
+
+
+def application_contact(value):
+    """Accept an explicit web application link or employer email."""
+    from urllib.parse import unquote, urljoin, urlsplit, urlsplit
+
+    value = str(value or "").strip()
+    if value.lower().startswith("mailto:"):
+        value = unquote(value[7:].split("?", 1)[0]).strip()
+    if re.fullmatch(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w.-]+\.[a-zA-Z]{2,}", value):
+        return value
+    try:
+        url = urlsplit(value)
+        if url.scheme in ("http", "https") and url.hostname and "." in url.hostname and not re.search(r"\s", value):
+            return value
+    except ValueError:
+        pass
+    return ""
 
 
 def _get_grammar_tool():
@@ -806,25 +827,20 @@ def scrape_job(url: str) -> Optional[dict]:
     job_description = extract_description(soup)
 
     application = ""
-    for a in soup.find_all("a", href=True):
-        txt  = a.get_text(strip=True).lower()
-        href = a["href"]
-        if "apply" in txt or "click here" in txt:
-            if "application-email" in href:
-                application = clean_application(href)
-                break
-            if href.startswith("http") and BASE_URL not in href:
-                application = href
-                break
+    for anchor in soup.find_all("a", href=True):
+        label = anchor.get_text(" ", strip=True)
+        href = anchor["href"]
+        if "application-email" in href:
+            application = application_contact(clean_application(href))
+        elif re.search(r"\bapply\b", label, re.IGNORECASE) and not href.startswith("#"):
+            target = urljoin(url, href)
+            if target != url:
+                application = application_contact(target)
+        if application:
+            break
     if not application:
-        m = re.search(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z]{2,}", job_description)
-        if m:
-            application = m.group(0)
-    if not application:
-        for a in soup.find_all("a", href=True):
-            if "application-email" in a["href"]:
-                application = clean_application(a["href"])
-                break
+        # Employer instructions may describe an offline process with no link.
+        application = url
 
     comp_anchor      = soup.find("a", class_="js_job_company_anchor")
     company_name     = ""
@@ -910,7 +926,9 @@ def collect_job_urls(max_pages: Optional[int] = None) -> list:
             href = a["href"]
             if "job-detail" not in href:
                 continue
-            full = href if href.startswith("http") else BASE_URL + href
+            full = urljoin(url, href)
+            if urlsplit(full).netloc != urlsplit(BASE_URL).netloc:
+                continue
             full = re.sub(r"/nav-\d+.*$", "", full)
             if full not in seen:
                 seen.add(full)
@@ -929,11 +947,92 @@ def collect_job_urls(max_pages: Optional[int] = None) -> list:
 #  SAVE CSV / JSON
 # ─────────────────────────────────────────────────────────────
 
+BRIGHTER_MONDAY = "https://www.brightermonday.co.ug"
+
+
+def collect_brightermonday_urls(max_pages):
+    urls = {}
+    for page in range(1, (max_pages or 2) + 1):
+        listing_url = f"{BRIGHTER_MONDAY}/jobs?page={page}"
+        soup = fetch(listing_url)
+        if not soup:
+            break
+        count = len(urls)
+        for anchor in soup.find_all("a", href=True):
+            link = urlsplit(urljoin(listing_url, anchor["href"]))
+            if link.netloc == urlsplit(BRIGHTER_MONDAY).netloc and link.path.startswith("/listings/"):
+                urls.setdefault(BRIGHTER_MONDAY + link.path, None)
+        if len(urls) == count:
+            break
+        time.sleep(DELAY)
+    return list(urls)
+
+
+def scrape_brightermonday_job(url):
+    soup = fetch(url)
+    if not soup:
+        return None
+    entities = []
+    for script in soup.select('script[type="application/ld+json"]'):
+        try:
+            data = json.loads(script.get_text())
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            entities.extend(data.get("@graph", [data]))
+        elif isinstance(data, list):
+            entities.extend(data)
+    entities = [entity for entity in entities if isinstance(entity, dict)]
+    by_id = {entity["@id"]: entity for entity in entities if entity.get("@id")}
+    job = next((entity for entity in entities if entity.get("@type") == "JobPosting"), {})
+    title = job.get("title", "")
+    description = BeautifulSoup(job.get("description") or "", "html.parser").get_text("\n", strip=True)
+    if not title or not description:
+        return None
+
+    organization = job.get("hiringOrganization") or {}
+    organization = by_id.get(organization.get("@id"), organization)
+    location = job.get("jobLocation") or {}
+    if isinstance(location, list):
+        location = next(iter(location), {})
+    address = location.get("address") or {}
+    education = job.get("educationRequirements") or {}
+    qualifications = job.get("qualifications") or ""
+    if isinstance(education, dict):
+        qualifications = education.get("credentialCategory") or qualifications
+    experience = job.get("experienceRequirements") or {}
+    if isinstance(experience, dict):
+        months = experience.get("monthsOfExperience")
+        experience = f"{months} months" if months is not None else ""
+    employment = job.get("employmentType") or ""
+    if isinstance(employment, list):
+        employment = ", ".join(employment)
+    logo = organization.get("logo") or ""
+    if isinstance(logo, dict):
+        logo = logo.get("url") or logo.get("contentUrl") or ""
+    return {
+        "job_title": title,
+        "job_type": employment.replace("_", " ").title(),
+        "qualifications": qualifications,
+        "experience": experience,
+        "location": address.get("addressLocality") or address.get("addressRegion") or "Uganda",
+        "field": job.get("occupationalCategory") or "",
+        "date_posted": (job.get("datePosted") or "")[:10],
+        "deadline": (job.get("validThrough") or "")[:10],
+        "job_description": description,
+        "application": url,
+        "company_name": organization.get("name") or "",
+        "company_logo": logo,
+        "industry": job.get("industry") or "",
+        "job_url": url,
+    }
+
+
 def save_csv(jobs: list, filename: str):
     with open(filename, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=COLUMNS, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(jobs)
+        writer = csv.writer(f)
+        writer.writerow(['Job Title', 'Job Type', 'Job Qualifications', 'Job Experience', 'Job Location', 'Job Field', 'Date Posted', 'Deadline', 'Job Description', 'Application', 'Company URL', 'Company Name', 'Company Logo', 'Company Industry', 'Company Founded', 'Company Type', 'Company Website', 'Company Address', 'Company Details', 'Job URL', 'Estimated Deadline', 'Salary Range'])
+        writer.writerows([job.get(key, "") for key in COLUMNS] for job in jobs)
     log.info(f"💾 Saved {len(jobs)} jobs → {filename}")
 
 
@@ -1306,7 +1405,7 @@ def upload_logo(logo_url: str) -> Optional[int]:
     if not logo_url or not logo_url.startswith("http"):
         return None
 
-    from urllib.parse import unquote
+    from urllib.parse import unquote, urljoin, urlsplit
     logo_url_decoded = unquote(logo_url)
 
     ext = logo_url_decoded.lower().rsplit(".", 1)[-1]
@@ -1530,11 +1629,13 @@ def main():
 
     if not args.no_post and MISTRAL_API_KEY == "YOUR_MISTRAL_API_KEY_HERE":
         log.warning("⚠️  MISTRAL_API_KEY not set — paraphrasing will fail.")
-    if not args.no_post and WP_SITE_URL == "":
+    if not args.no_post and not (WP_BASE and WP_USERNAME and WP_APP_PASSWORD):
         log.warning("⚠️  WP_SITE_URL not configured — WordPress posting will fail.")
 
     # ── Step 1: collect URLs ──────────────────────────────────
-    job_urls = collect_job_urls(max_pages=args.pages)
+    board_urls = collect_brightermonday_urls(args.pages)
+    job_urls = list(dict.fromkeys(collect_job_urls(max_pages=args.pages) + board_urls))
+    board_urls = set(board_urls)
     total    = len(job_urls)
     print(f"\n{'─' * 78}")
     print(f"  Total unique job URLs found: {total}")
@@ -1549,6 +1650,8 @@ def main():
     posted = 0
     skipped_dup = 0
 
+    publication_enabled = bool(WP_BASE and WP_USERNAME and WP_APP_PASSWORD) and not args.no_post
+
     for i, url in enumerate(job_urls, 1):
         log.info(f"[{i}/{total}] Scraping: {url}")
 
@@ -1559,18 +1662,19 @@ def main():
             continue
 
         try:
-            job = scrape_job(url)
+            job = scrape_brightermonday_job(url) if url in board_urls else scrape_job(url)
             if not job:
                 print(f"\n  ⚠  [{i}/{total}] Skipped (no usable title): {url}\n")
                 continue
 
+            job = {key: job.get(key, "") for key in COLUMNS}
             jobs.append(job)
             print_job(job, i, total)
 
             job_id = make_job_id(job, i)
             mark_read(job_id, url, job["job_title"], job["company_name"], i)
 
-            if not args.no_post:
+            if publication_enabled:
                 # ── Paraphrase ────────────────────────────────
                 if args.no_paraphrase:
                     final_title = job["job_title"]
@@ -1580,6 +1684,13 @@ def main():
                     final_title = paraphrase_title(job["job_title"])
                     log.info(f"  ✏  Paraphrasing description…")
                     final_desc  = paraphrase_description(job["job_description"])
+
+                from html import escape
+                apply_target = job["application"]
+                email = "@" in apply_target and not apply_target.startswith(("http://", "https://"))
+                label = "Email your application" if email else "Open the original vacancy and follow the application instructions"
+                href = "mailto:" + apply_target if email else apply_target
+                final_desc += f'<p><strong>How to apply</strong><br><a href="{escape(href, quote=True)}">{label}</a></p>'
 
                 # ── Company ──────────────────────────────────
                 save_company(job)
@@ -1621,6 +1732,11 @@ def main():
     if args.json:
         print(f"  JSON output          : {args.output}.json")
     print(f"{'═' * 78}\n")
+
+    if not job_urls:
+        raise SystemExit("Neither job source returned vacancy URLs")
+    if not args.no_post and (not publication_enabled or (errors and not posted)):
+        raise SystemExit("WordPress publication failed; see the workflow log")
 
 
 if __name__ == "__main__":
