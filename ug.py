@@ -1650,13 +1650,24 @@ def main():
     board_urls = collect_brightermonday_urls(args.pages)
     job_urls = list(dict.fromkeys(collect_job_urls(max_pages=args.pages) + board_urls))
     board_urls = set(board_urls)
+    from jobweb import jobweb_jobs, recent_posts
+    today = datetime.utcnow().date()
+    processed_ids, processed_urls = load_processed_ids()
+    extra = jobweb_jobs("Uganda", today, requests.get, processed_urls,
+                        recent_posts(PROCESSED_IDS_FILE, today))
+    jobweb_rows = {row["Job URL"]: {
+        "job_title": row["Job Title"], "company_name": row["Company Name"],
+        "location": row["Job Location"], "job_type": row["Job Type"],
+        "date_posted": row["Date Posted"], "deadline": row["Deadline"],
+        "job_url": row["Job URL"], "application": row["Application"],
+        "job_description": row["Job Description"],
+    } for row in extra}
+    job_urls.extend(url for url in jobweb_rows if url not in job_urls)
     total    = len(job_urls)
     print(f"\n{'─' * 78}")
     print(f"  Total unique job URLs found: {total}")
     print(f"{'─' * 78}\n")
 
-    # Load already-processed IDs to skip duplicates
-    processed_ids, processed_urls = load_processed_ids()
 
     # ── Step 2: scrape, paraphrase, post ─────────────────────
     jobs   = []
@@ -1676,7 +1687,14 @@ def main():
             continue
 
         try:
-            job = scrape_brightermonday_job(url) if url in board_urls else scrape_job(url)
+            if url in jobweb_rows:
+                job = jobweb_rows[url]
+                if any((item["job_title"].casefold(), item["company_name"].casefold()) ==
+                       (job["job_title"].casefold(), job["company_name"].casefold()) for item in jobs):
+                    skipped_dup += 1
+                    continue
+            else:
+                job = scrape_brightermonday_job(url) if url in board_urls else scrape_job(url)
             if not job:
                 print(f"\n  ⚠  [{i}/{total}] Skipped (no usable title): {url}\n")
                 continue
@@ -1747,7 +1765,7 @@ def main():
     print(f"{'═' * 78}\n")
 
     if not job_urls:
-        raise SystemExit("Neither job source returned vacancy URLs")
+        raise SystemExit("No job source returned vacancy URLs")
     if not args.no_post and (not publication_enabled or (errors and not posted)):
         raise SystemExit("WordPress publication failed; see the workflow log")
 
