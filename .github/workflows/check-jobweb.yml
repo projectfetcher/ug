@@ -1,0 +1,44 @@
+name: Check JobWeb source
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'jobweb.py'
+      - 'test_jobweb.py'
+      - '.github/workflows/check-jobweb.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest -v test_jobweb
+      - name: Read the current board without publishing
+        run: |
+          python -m pip install 'requests>=2.32,<3'
+          python - <<'PY'
+          from datetime import datetime, timezone
+          import logging
+          import requests
+          from jobweb import jobweb_jobs
+          logging.basicConfig(level=logging.INFO)
+          calls = []
+          def get(url, **options):
+              response = requests.get(url, **options)
+              calls.append(response.status_code)
+              return response
+          rows = jobweb_jobs("Uganda", datetime.now(timezone.utc).date(), get, set(), [])
+          print(f"Requests: {len(calls)}. Eligible vacancies: {len(rows)}.")
+          if len(calls) < 2 or 200 not in calls[1:]:
+              raise SystemExit("No listing details could be read from JobWeb")
+          if not rows:
+              print("::warning::No eligible jobs. Check freshness and the page format.")
+          PY
